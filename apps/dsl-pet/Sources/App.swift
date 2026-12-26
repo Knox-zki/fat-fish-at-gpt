@@ -41,6 +41,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTex
     var engine:PetEngine!
     var notices:[PetNotice] = [], selectedNotice=0
     var bubbleTextPage=0,bubbleTextPages:[String]=[]
+    var bubbleLayout: BubbleLayout?
+    var commandWatcher: DispatchSourceFileSystemObject?
+    var lastCommandSweep = 0.0
     var noticePanel:PetPanel!, bubblePanel:PetPanel!, noticeBell:NSButton!, noticeTitle:NSTextField!, noticeText:NSTextView!
     var noticePrevious:NSButton!, noticeNext:NSButton!, noticeOpen:NSButton!, noticePage:NSTextField!
     var replyPanel:PetPanel?, replyText:NSTextView?, replyStatus:NSTextField?, replySend:NSButton?
@@ -90,9 +93,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTex
         engine.changed={ [weak self] in self?.render() };engine.log={ [weak self] line in self?.record(line) }
         statusItem=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength);statusItem.button?.title="DSL";statusItem.menu=makeMenu()
         setupNotices();panel.orderFrontRegardless();event("show")
+        observeCommands()
         timer=Timer.scheduledTimer(withTimeInterval:0.025,repeats:true) { [weak self] _ in
             guard let self else{return};let now=Date();let dt=min(now.timeIntervalSince(self.lastTick),0.25);self.lastTick=now
-            self.readCommands();self.engine.tick(dt);self.checkMainInputActivity()
+            // Keep a fallback for missed events or a replaced directory.
+            let uptime = ProcessInfo.processInfo.systemUptime
+            if uptime - self.lastCommandSweep >= 0.5 {
+                self.lastCommandSweep = uptime
+                if self.commandWatcher == nil { self.observeCommands() }
+                self.readCommands()
+            }
+            self.engine.tick(dt);self.checkMainInputActivity()
             if self.gptActivationAccepted && NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex" {self.gptBecameFrontmost=true}
             if now.timeIntervalSince(self.lastStatus)>0.5 { self.writeStatus();self.lastStatus=now }
         }
@@ -130,6 +141,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTex
         d["latest_notice_id"]=notices.last?.id;d["latest_notice_kind"]=notices.last?.kind;d["selected_thread_id"]=notices.indices.contains(selectedNotice) ? notices[selectedNotice].threadID:nil;d["last_opened_thread_id"]=lastOpenedThread
         if let bytes=try? JSONSerialization.data(withJSONObject:d,options:[.prettyPrinted,.sortedKeys]) {try? bytes.write(to:ipc.appendingPathComponent("status.json"),options:.atomic)}
     }
+    func observeCommands() {
+        let dir = ipc.appendingPathComponent("commands")
+        commandWatcher = watchCommands(in: dir, changed: { [weak self] in
+            self?.readCommands()
+        }, invalidated: { [weak self] in
+            self?.commandWatcher = nil
+        })
+    }
+
     func readCommands() {
         let fm=FileManager.default,dir=ipc.appendingPathComponent("commands")
         for f in ((try? fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil)) ?? []).filter({$0.pathExtension=="json"}).sorted(by:{$0.lastPathComponent<$1.lastPathComponent}) {
@@ -175,4 +195,26 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTex
         let label=NSTextField(wrappingLabelWithString:"");label.frame=NSRect(x:20,y:20,width:610,height:270);label.font=NSFont.monospacedSystemFont(ofSize:12,weight:.regular);root.addSubview(label);debugLabel=label;debugWindow=w;render();w.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {false}
+}
+
+// Python publishes complete .json commands via atomic rename. Coalesced events
+// are fine because each callback drains the directory in filename order.
+func watchCommands(in dir: URL, changed: @escaping () -> Void,
+                   invalidated: @escaping () -> Void) -> DispatchSourceFileSystemObject? {
+    let fd = open(dir.path, O_EVTONLY | O_DIRECTORY)
+    guard fd >= 0 else { return nil }
+    let source = DispatchSource.makeFileSystemObjectSource(
+        fileDescriptor: fd, eventMask: [.write, .delete, .rename, .revoke], queue: .main)
+    source.setCancelHandler { close(fd) }
+    source.setEventHandler { [weak source] in
+        guard let source else { return }
+        if !source.data.intersection([.delete, .rename, .revoke]).isEmpty {
+            source.cancel()
+            invalidated()
+        } else {
+            changed()
+        }
+    }
+    source.activate()
+    return source
 }

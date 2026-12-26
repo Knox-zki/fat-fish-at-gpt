@@ -1,5 +1,14 @@
 import AppKit
 
+// Bound the cache to the currently displayed text. Notice IDs can be reused
+// with edited messages, so an ID alone cannot identify a layout.
+struct BubbleLayout {
+    let text: String
+    let font: NSFont
+    let width: CGFloat
+    let pages: [String]
+}
+
 struct PetNotice {
     let id: String
     var title: String
@@ -60,8 +69,12 @@ extension Controller {
         if let index=notices.firstIndex(where:{$0.id==n.id}) {notices.remove(at:index)}
         notices.append(n);if notices.count>20 {notices.removeFirst(notices.count-20)}
         selectedNotice=notices.count-1;bubbleTextPage=0
-        setupNotices();updateNoticeUI()
-        if (e.show_bubble ?? true) && !["hidden","quit"].contains(engine.mode) {bubblePanel.orderFrontRegardless()}
+        setupNotices()
+        let show = (e.show_bubble ?? true) && !["hidden","quit"].contains(engine.mode)
+        // A quiet update must not replace the text of a still-visible bubble.
+        if !show { bubblePanel.orderOut(nil) }
+        updateNoticeUI()
+        if show { bubblePanel.orderFrontRegardless() }
         writeStatus();return true
     }
     func setupNotices() {
@@ -110,8 +123,9 @@ extension Controller {
         guard !notices.isEmpty else{return}
         selectedNotice=max(0,min(selectedNotice,notices.count-1));let n=notices[selectedNotice]
         noticeTitle.stringValue="\(n.label) · \(n.title)";bubblePanel.contentView?.toolTip=noticeTitle.stringValue+" · 左键翻页，右键关闭"
-        let font=NSFont.systemFont(ofSize:n.message.count<=80 ? 24:14,weight:n.message.count<=80 ? .semibold:.regular)
-        let width:CGFloat=n.message.count<=80 ? 224:254
+        let short = n.message.count <= 80
+        let font=NSFont.systemFont(ofSize:short ? 24:14,weight:short ? .semibold:.regular)
+        let width:CGFloat=short ? 224:254
         bubbleTextPages=paginateBubble(n.message,font:font,width:width-14)
         bubbleTextPage=max(0,min(bubbleTextPage,bubbleTextPages.count-1))
         let message=bubbleTextPages[bubbleTextPage];noticeText.string=message;noticeText.font=font
@@ -134,6 +148,10 @@ extension Controller {
     }
     @objc func dismissNotice(){markNoticeRead();bubblePanel.orderOut(nil);writeStatus()}
     func paginateBubble(_ message:String,font:NSFont,width:CGFloat)->[String] {
+        if let layout = bubbleLayout, layout.width == width, layout.font == font,
+           layout.text.utf8.elementsEqual(message.utf8) {
+            return layout.pages
+        }
         var result:[String]=[],page=""
         for char in message {
             let candidate=page+String(char)
@@ -141,7 +159,9 @@ extension Controller {
             if height>98 && !page.isEmpty {result.append(page);page=String(char)} else {page=candidate}
         }
         if !page.isEmpty {result.append(page)}
-        return result.isEmpty ? [message]:result
+        if result.isEmpty { result = [message] }
+        bubbleLayout = BubbleLayout(text: message, font: font, width: width, pages: result)
+        return result
     }
     @objc func turnBubblePage() {
         guard !notices.isEmpty else{return}

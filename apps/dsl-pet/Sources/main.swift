@@ -1,6 +1,49 @@
 import AppKit
 
+func noticeSelfTest() throws {
+    let controller = Controller()
+    let font = NSFont.systemFont(ofSize: 14)
+    let message = String(repeating: "分段 🐟 e\u{301}\n", count: 16)
+    let pages = controller.paginateBubble(message, font: font, width: 240)
+    precondition(pages.count > 1 && pages.joined().utf8.elementsEqual(message.utf8))
+    precondition(controller.paginateBubble(message, font: font, width: 240) == pages)
+    let edited = message + "修改"
+    precondition(controller.paginateBubble(edited, font: font, width: 240).joined() == edited)
+    _ = controller.paginateBubble(edited, font: font, width: 180)
+    precondition(controller.bubbleLayout?.width == 180)
+    let larger = NSFont.systemFont(ofSize: 24)
+    _ = controller.paginateBubble(edited, font: larger, width: 180)
+    precondition(controller.bubbleLayout?.font == larger)
+
+    // Exercise delivery and replacement in a private temporary directory only.
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let dir = root.appendingPathComponent("commands")
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let command = dir.appendingPathComponent("test.json")
+    var delivered = false, invalidated = false
+    let watcher = watchCommands(in: dir, changed: {
+        if (try? Data(contentsOf: command)) == Data("{}".utf8) { delivered = true }
+    }, invalidated: { invalidated = true })
+    precondition(watcher != nil)
+    defer { watcher?.cancel() }
+    func waitUntil(_ predicate: () -> Bool) {
+        let deadline = Date().addingTimeInterval(3)
+        while !predicate() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(predicate())
+    }
+    try Data("{}".utf8).write(to: command, options: .atomic)
+    waitUntil { delivered }
+    try fm.moveItem(at: dir, to: root.appendingPathComponent("old"))
+    waitUntil { invalidated }
+    print("PASS: notice pagination, layout invalidation, atomic delivery and directory replacement")
+}
+
 func selfTest() throws {
+    try noticeSelfTest()
     let data=try Data(contentsOf:URL(fileURLWithPath:CommandLine.arguments[2]));let a=try JSONDecoder().decode([Animation].self,from:data)
     let e=PetEngine(a);e.chooseNumber={_ in 0}
     func send(_ event:String,_ kind:String?=nil){precondition(e.handle(PetEvent(id:UUID().uuidString,event:event,kind:kind)))}
